@@ -6,3 +6,5 @@ Recordings/
 *.html
 *.json
 *.log
+dataset_results/
+ov1_split1.zip

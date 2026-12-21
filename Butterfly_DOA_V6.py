@@ -1,4 +1,4 @@
-"""Butterfly DOA prototype. W, L, R, Z. Windows WDM-KS or PCM32/Float32 WAV.
+"""Butterfly DOA prototype for Butterfly W/L/R/Z and dataset W/X/Y/Z layouts.
 Uncalibrated directions only. No external web service. Ctrl+C stops capture.
 """
 import argparse, base64, csv, io, json, math, secrets, sys, time, wave, webbrowser
@@ -10,18 +10,22 @@ HOP=480
 N=1920
 VERTICAL_GAIN=1.45
 VERTICAL_BIAS_DEG=-3.5
-import struct, re
+# Physical mounting polarity. Set to -1 only when the installed Z dipole is
+# wired with its positive lobe opposite to the documented array direction.
+VERTICAL_POLARITY=1.0
+INPUT_LAYOUT="raw"
+import struct, re, urllib.request, zipfile, threading
 
 def info(path):
-    """Return RIFF audio layout, including files unsupported by Python 3.10 wave."""
+    """Return RIFF audio layout, including WAVE_FORMAT_EXTENSIBLE files."""
     with open(path,'rb') as f:
         hdr=f.read(12)
         if hdr[:4]!=b'RIFF' or hdr[8:]!=b'WAVE':
-            raise ValueError('需要标准 RIFF WAV 文件')
+            raise ValueError('expected RIFF WAV')
         fmt=payload=None
         while True:
             h=f.read(8)
-            if len(h)<8:break
+            if len(h)<8: break
             kind,n=struct.unpack('<4sI',h)
             start=f.tell()
             if kind==b'fmt ' and n>=16:
@@ -30,29 +34,41 @@ def info(path):
                 payload=start,n
                 break
             f.seek(start+n+(n&1))
-        if not fmt or fmt[0] not in (1,3) or fmt[1:]!=(4,RATE,RATE*16,16,32) or not payload:
-            raise ValueError('请选择 48 kHz 四通道 PCM32 或 Float32 WAV。不要使用补零六通道副本。')
+        if not fmt or fmt[0] not in (1,3,65534) or fmt[1]!=4 or fmt[5] not in (16,32) or not payload:
+            raise ValueError('WAV must be four-channel PCM/Float32')
         start,n=payload
-        if n%16 or n==0 or f.seek(0,2)<start+n:
-            raise ValueError('录音为空或不完整，请先停止录制。')
-        return fmt[0],start,n//16
+        block=fmt[1]*fmt[5]//8
+        if n%block or n==0 or f.seek(0,2)<start+n:
+            raise ValueError('WAV data is empty or truncated')
+        return fmt[0],start,n//block,fmt[1],fmt[2],fmt[5]
 
 def samples(path):
-    tag,offset,frames=info(path)
+    tag,offset,frames,channels,rate,bits=info(path)
+    block=channels*bits//8
     with open(path,'rb') as f:
         f.seek(offset)
         while frames:
             n=min(65536,frames)
-            data=f.read(n*16)
-            if len(data)!=n*16:raise IOError('WAV 数据不完整')
-            arr=np.frombuffer(data,'<f4' if tag==3 else '<i4').reshape(n,4)
-            if tag==1:arr=arr.astype(np.float64)*(2.0**-31)
-            if not np.isfinite(arr).all(): raise ValueError('WAV 包含非有限样本')
+            data=f.read(n*block)
+            if len(data)!=n*block: raise IOError('truncated WAV data')
+            if bits==16:
+                arr=np.frombuffer(data,'<i2').reshape(n,channels).astype(np.float64)/(2.0**15)
+            elif tag==3:
+                arr=np.frombuffer(data,'<f4').reshape(n,channels).astype(np.float64)
+            else:
+                arr=np.frombuffer(data,'<i4').reshape(n,channels).astype(np.float64)/(2.0**31)
+            if not np.isfinite(arr).all(): raise ValueError('WAV contains non-finite samples')
             yield arr
             frames-=n
 
 def read(path):
-    return np.concatenate(list(samples(path)),axis=0).astype(np.float64,copy=False)
+    rate=info(path)[4]
+    x=np.concatenate(list(samples(path)),axis=0).astype(np.float64,copy=False)
+    if rate != RATE:
+        old=np.arange(len(x),dtype=np.float64)
+        new=np.arange(0,len(x),rate/RATE,dtype=np.float64)
+        x=np.column_stack([np.interp(new,old,x[:,j]) for j in range(x.shape[1])])
+    return x
 
 class FloatWriter:
     """Match the observed Butterfly RIFF layout: fmt, fact, PEAK, data."""
@@ -206,14 +222,18 @@ class Tracker:
         flat=float(np.exp(np.log(power+1e-15).mean())/(power.mean()+1e-15))
         floor=self.floor
         self.floor=max(-94.,min(-52.,floor+(.07 if level<floor else .001)*(level-floor)))
-        voiced=level>max(-85.,floor+6) and pitch>.53 and flat<.16
+        if INPUT_LAYOUT=='xyz':
+            voiced=level>max(-85.,floor+3)
+        else:
+            voiced=level>max(-85.,floor+6) and pitch>.53 and flat<.16
         self.votes.append(int(voiced))
         if sum(self.votes)>=4:self.hold=14
         elif self.hold:self.hold-=1
         vad=int(self.hold>0)
         # Equalise in the complex domain before combining nearby bins.
         y=f[:100].copy()
-        y[:,1:]*=EQ
+        if INPUT_LAYOUT!='xyz':
+            y[:,1:]*=EQ
         ps=pool(abs(y)**2)
         cs=pool(y[:,1:]*y[:,:1].conj())
         if self.ps is None:self.ps,self.cs=ps,cs
@@ -232,14 +252,21 @@ class Tracker:
         weights/=weights.sum()+1e-15
         g=weights@dirs
         q=float(min(1,np.linalg.norm(g)*(weights@reliability)))
-        v=unit(np.array([(g[0]+g[1])*.70710678,(g[1]-g[0])*.70710678,g[2]]))
+        if INPUT_LAYOUT=='xyz':
+            # Dataset layout is W, X, Y, Z. Its documented axes are
+            # x=right, y=up, z=front, while V6 stores front/right/up.
+            v=unit(np.array([g[2],g[0],g[1]]))
+        else:
+            v=unit(np.array([(g[0]+g[1])*.70710678,(g[1]-g[0])*.70710678,
+                             VERTICAL_POLARITY*g[2]]))
         # V6 keeps the V4 horizontal solution and applies a configurable
         # elevation calibration after spatial fusion. This leaves azimuth
         # unchanged while correcting the vertical transfer mismatch.
         horizontal=np.hypot(v[0],v[1])
         elevation=np.arctan2(v[2],max(horizontal,1e-12))
-        elevation=np.clip(elevation*VERTICAL_GAIN+np.radians(VERTICAL_BIAS_DEG),
-                          -np.pi/2+1e-6,np.pi/2-1e-6)
+        if INPUT_LAYOUT!='xyz':
+            elevation=np.clip(elevation*VERTICAL_GAIN+np.radians(VERTICAL_BIAS_DEG),
+                              -np.pi/2+1e-6,np.pi/2-1e-6)
         v=unit(np.array([np.cos(elevation)*np.cos(np.arctan2(v[1],v[0])),
                          np.cos(elevation)*np.sin(np.arctan2(v[1],v[0])),
                          np.sin(elevation)]))
@@ -255,6 +282,51 @@ class Tracker:
         vec=np.r_[self.slow,self.fast] if reliable and self.miss==0 else np.zeros(6)
         # Time is local to this stream, at the END of the current hop.
         return [round(self.n/RATE,6),round(level,2),round(q,4),*np.round(vec,7).tolist(),vad,round(pitch,3)]
+
+class RobotImu:
+    """Background reader for Microduck Studio diagnostics.
+
+    The diagnostic gravity vector supplies roll and pitch.  It cannot observe
+    rotation around gravity, so yaw compensation requires a separate heading
+    sensor and is deliberately left unchanged.
+    """
+    def __init__(self, url='http://192.168.2.110:8000', period=0.5):
+        self.url=url.rstrip('/') + '/api/diag'
+        self.period=max(.1,float(period)); self.gravity=None; self.age=time.monotonic()
+        self.error=''; self.stop=threading.Event()
+        self.thread=threading.Thread(target=self._run,daemon=True,name='Butterfly-robot-imu')
+        self.thread.start()
+    def _run(self):
+        while not self.stop.wait(self.period):
+            try:
+                req=urllib.request.Request(self.url,headers={'Cache-Control':'no-cache'})
+                with urllib.request.urlopen(req,timeout=2.5) as r: data=r.read()
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    state=json.loads(z.read('state.json').decode('utf-8'))
+                g=np.asarray(state.get('gravity'),dtype=float)
+                if g.shape==(3,) and np.isfinite(g).all() and np.linalg.norm(g)>.5:
+                    self.gravity=unit(g); self.age=time.monotonic(); self.error=''
+            except Exception as exc:
+                self.error=str(exc)
+    def close(self): self.stop.set()
+    def rotate(self, v):
+        g=self.gravity
+        if g is None or time.monotonic()-self.age>2.0:return np.asarray(v),False
+        # Shortest rotation mapping measured down direction onto world down.
+        target=np.array([0.,0.,-1.]); axis=np.cross(g,target); s=np.linalg.norm(axis)
+        c=float(np.clip(g@target,-1.,1.))
+        if s<1e-8:return np.asarray(v),True
+        axis/=s; angle=math.atan2(s,c); vv=np.asarray(v,dtype=float)
+        out=vv*math.cos(angle)+np.cross(axis,vv)*math.sin(angle)+axis*(axis@vv)*(1-math.cos(angle))
+        return unit(out),True
+
+def compensate_row(row, imu):
+    if imu is None:return row
+    a=np.asarray(row,dtype=float).copy()
+    for start in (3,6):
+        v,ok=imu.rotate(a[start:start+3])
+        if ok:a[start:start+3]=v
+    return a.tolist()
 
 def replay(path):
     x=read(path)
@@ -665,13 +737,14 @@ if(!live){
 def render(payload):
     return PAGE.replace('__DATA__',json.dumps(payload,separators=(',',':'))).encode('utf-8')
 
-def serve(url_open=True,sd=None):
+def serve(url_open=True,sd=None,robot_imu_url=None):
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import urlsplit,parse_qs
     if sd is None:
         import sounddevice as sd
     idx=device(sd)
     q=deque(maxlen=256)
+    robot_imu=RobotImu(robot_imu_url) if robot_imu_url else None
     track=Tracker()
     history=deque(maxlen=2000)
     seq=expected=errors=sample_index=next_sample=0
@@ -764,7 +837,8 @@ def serve(url_open=True,sd=None):
                         expected=number+1
                         x=np.frombuffer(raw,'<i4').reshape(-1,12)[:,:4]/2147483648.
                         next_sample=first+len(x)
-                        history.extend(track.push(x))
+                        for row in track.push(x):
+                            history.append(compensate_row(row,robot_imu))
                         received=time.monotonic()
                     if not stream.active or time.monotonic()-received>6:
                         raise RuntimeError('音频中断，请检查 USB 和设备占用并重新启动。')
@@ -774,6 +848,7 @@ def serve(url_open=True,sd=None):
                     time.sleep(.001)
             finally:
                 done=True
+                if robot_imu is not None: robot_imu.close()
                 server.shutdown()
                 http_thread.join(timeout=2)
                 if http_errors:
@@ -781,7 +856,7 @@ def serve(url_open=True,sd=None):
     print('已结束。')
 
 def main():
-    global VERTICAL_GAIN,VERTICAL_BIAS_DEG
+    global VERTICAL_GAIN,VERTICAL_BIAS_DEG,VERTICAL_POLARITY,INPUT_LAYOUT
     p=argparse.ArgumentParser(description='Butterfly V6 单文件声源定位，默认实时模式，重点优化垂直方向误差。')
     p.add_argument('wav',nargs='?',type=Path)
     p.add_argument('--live',action='store_true',help='连接 WDM-KS 设备并启动实时页面')
@@ -792,17 +867,28 @@ def main():
                    help='垂直角增益，默认 1.45，可用 1.0 关闭增益校正')
     p.add_argument('--vertical-bias',type=float,default=VERTICAL_BIAS_DEG,
                    help='垂直角偏置，单位度，默认 -3.5')
+    p.add_argument('--vertical-polarity',type=float,choices=[-1.0,1.0],default=VERTICAL_POLARITY,
+                   help='Z 轴物理极性，默认 1，安装反向时使用 -1')
+    p.add_argument('--layout',choices=['raw','xyz'],default=INPUT_LAYOUT,
+                   help='???????raw=W/L/R/Z?xyz=??? W/X/Y/Z')
+    p.add_argument('--robot-imu-url',default='http://192.168.2.110:8000',
+                   help='Microduck Studio 地址，实时模式用重力向量补偿俯仰和横滚')
+    p.add_argument('--no-robot-imu',action='store_true',
+                   help='关闭机器人 IMU 姿态补偿')
     args=p.parse_args()
     VERTICAL_GAIN=float(args.vertical_gain)
     VERTICAL_BIAS_DEG=float(args.vertical_bias)
+    VERTICAL_POLARITY=float(args.vertical_polarity)
+    INPUT_LAYOUT=args.layout
     if args.reference and (args.wav is None or args.live):p.error('--reference 需要同时指定 WAV，不能和 --live 一起使用。')
     if args.convert:
         return convert(args.wav) if args.wav else pick_files()
     if args.live or args.wav is None:
-        serve(not args.no_browser)
+        serve(not args.no_browser,robot_imu_url=None if args.no_robot_imu else args.robot_imu_url)
     else:
         rows,audio=replay(args.wav)
-        duration=info(args.wav)[2]/RATE
+        audio_data=read(args.wav)
+        duration=len(audio_data)/RATE
         txt=args.reference
         ref=get_reference(txt,duration) if txt else None
         compare_csv(args.wav,rows,ref)
